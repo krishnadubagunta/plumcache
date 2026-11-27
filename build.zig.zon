@@ -36,13 +36,13 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
-        .plumplugin = .{
-            .url = "git+https://github.com/krishnadubagunta/plumplugin.git#b8b8fd897cdc1750b052db6d404e08d767cef2d9",
-            .hash = "plumplugin-1.0.3-6krBI1IvAADelMElciwdyjrZyESb016_kRbR5YV1TRR8",
-        },
         .toml = .{
             .url = "git+https://github.com/sam701/zig-toml#4eaf469d7d914dbe2102f0f59865f15d5415bc7b",
             .hash = "toml-0.3.0-bV14BUyoAQDjO4qvfMqxgdrsre4W1AlH7gvwpO4o9sA9",
+        },
+        .plumplugin = .{
+            .url = "git+https://github.com/krishnadubagunta/plumplugin#8c42059c7eef160b9c71bd68c40f207a5701f840",
+            .hash = "plumplugin-1.0.3-6krBI8kvAACYLUDaRQmqzKBlcd5cftTtapnFdieCdPMK",
         },
     },
     .paths = .{
