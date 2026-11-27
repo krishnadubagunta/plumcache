@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const toml = @import("toml");
-const tokenize = @import("../tokenize.zig");
+const tokenize = @import("plumplugin").tokenize;
 const Allocator = std.mem.Allocator;
 
 /// Default path to the configuration file if not specified by environment variable

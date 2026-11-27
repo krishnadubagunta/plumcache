@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const handlers = @import("../handlers/handler.zig");
+const hooks = @import("../core/hooks.zig");
 
 /// The supported commands.
 pub const Command = enum {
@@ -27,10 +28,12 @@ pub fn ParseCommand(cmd: []const u8) ?Command {
 /// Runs `cmd` with the space-separated arguments in `args` and returns the reply.
 ///
 /// The reply is `PONG`, `OK`, `NOT_FOUND`, `ERROR` or a stored value. A stored
-/// value is only valid until its key is overwritten or deleted.
+/// value is a copy that stays valid until the next successful `GET`.
 pub fn ExecuteCommand(cmd: Command, args: []const u8) []const u8 {
     // Log the command being executed and its arguments for debugging purposes.
     std.debug.print("Executing command: {any}, with args: \"{s}\"\n", .{ cmd, args });
+    // Apply what finished hooks changed before the command looks at the data.
+    if (cmd != .PING) hooks.merge();
     // Use a switch statement to dispatch the command to the appropriate handler function
     // based on the `Command` enum variant.
     switch (cmd) {

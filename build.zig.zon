@@ -41,8 +41,8 @@
             .hash = "toml-0.3.0-bV14BUyoAQDjO4qvfMqxgdrsre4W1AlH7gvwpO4o9sA9",
         },
         .plumplugin = .{
-            .url = "git+https://github.com/krishnadubagunta/plumplugin#8c42059c7eef160b9c71bd68c40f207a5701f840",
-            .hash = "plumplugin-1.0.3-6krBI8kvAACYLUDaRQmqzKBlcd5cftTtapnFdieCdPMK",
+            // Local checkout while the plugin interface is unpublished.
+            .path = "../plumplugin",
         },
     },
     .paths = .{

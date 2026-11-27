@@ -104,17 +104,96 @@ All settings except `delimiter` are required. The server does not start if the f
 
 ## Plugins
 
-Plugin support is **partial**: libraries are loaded at startup, but their hooks are never called, so a plugin cannot change how the server behaves yet.
-
-For each name in a `srcSet`, PlumCache opens `lib<name>.dylib` (macOS) or `lib<name>.so` (Linux) using the system's library search, then calls its exported `load` function. That function returns a pointer to a `Plugin`, defined by the [plumplugin](https://github.com/krishnadubagunta/plumplugin) package:
+A plugin is a shared library that runs code before or after cache operations. It is defined by the [plumplugin](https://github.com/krishnadubagunta/plumplugin) package:
 
 | Field | Meaning |
 | --- | --- |
 | `name` | Plugin name. |
-| `hook` | One of `BeforeGet`, `BeforeSave`, `BeforeDelete`, `AfterGet`, `AfterSave` or `AfterDelete`. |
-| `run` | Function that receives a key and a value. |
+| `hook` | The one hook the plugin runs on. |
+| `run` | `fn (trie: *PlumTrie, key: []u8, value: []u8) void` |
 
-If any listed plugin cannot be loaded, the server does not start.
+### When hooks run
+
+| Hook | Runs | `value` |
+| --- | --- | --- |
+| `BeforeSave` | Before `SET` stores. | The value to be stored. |
+| `AfterSave` | After a successful `SET`. | The stored value. |
+| `BeforeGet` | Before `GET` looks up the key. | Empty. |
+| `AfterGet` | After `GET` finds a value. | The value found. |
+| `BeforeDelete` | Before `DELETE` removes the key. | Empty. |
+| `AfterDelete` | After a successful `DELETE`. | Empty. |
+
+Each plugin has its own worker, which handles one event at a time, in order.
+
+- **`Before*` hooks: the command waits.** Their changes are merged before the command continues. Editing the bytes of `key` or `value` in place also changes what the command uses. The length cannot change. Several plugins on one hook run in load order (eviction plugins first, then queue plugins), and each sees earlier changes.
+- **`After*` hooks: the command does not wait.** They are sent only if the operation succeeds. Editing `key` or `value` has no effect.
+- **`After*` changes appear later.** They are merged by the first command that starts after the hook finishes. A command sent right after the one that triggered a hook may not see its changes. For example, an `AfterGet` hook that deletes a key cannot guarantee the key is read only once.
+- **Each worker can have 4 unmerged `After*` events.** The next command that sends it another waits. A hook that never returns therefore eventually stops the server. A stuck `Before*` hook stops it at once.
+- Hooks cannot reject a command. Requests rejected for missing arguments, and `PING`, run no hooks.
+- Events and unmerged changes are lost when the server stops.
+
+### Using the trie
+
+A hook receives a **snapshot**: its own copy of the whole trie, taken when the event is sent. It does not see changes made after that. No locking is needed.
+
+| To | Use |
+| --- | --- |
+| Read a value | `trie.get(key)`. This also updates access data. |
+| Store a value | `trie.set(key, value)` |
+| Delete a key and everything under it | `trie.delete(key)` |
+| Visit nodes without updating access data | Walk `trie.root.children`. Each node's `pure` holds `value`, `created_at`, `last_accessed` and `access_count`. |
+
+When the changes are merged, **the latest change wins**, whether a command or a hook made it:
+
+- A value written by a hook replaces the current one only if the hook wrote it later.
+- A delete, on either side, removes only values written before it. Newer keys under a deleted branch survive.
+- This uses the time of each change, not of the snapshot. A hook that writes something based on old data still wins if it writes later.
+- Reads made with `get` add to `access_count` and may advance `last_accessed`.
+
+Change the trie only through `set` and `delete`. Direct edits to nodes are not reliably merged. Do not change a node's children while iterating over them, call `trie.deinit`, or keep any pointer after the hook returns.
+
+> **Cost:** every event copies the whole trie, for each plugin on that hook, on the thread running commands. This includes `Before*` hooks and hooks that never use the trie. In one release-build measurement with 100,000 keys, a copy took about 13 ms for nested keys (about 50 children per node) and 61 ms with all keys at one level.
+
+### Writing a plugin
+
+Each library provides one plugin and exports it with `exportPlugin`. This one upper-cases every stored value:
+
+```zig
+const std = @import("std");
+const plumplugin = @import("plumplugin");
+
+fn run(_: *plumplugin.PlumTrie, _: []u8, value: []u8) void {
+    for (value) |*c| c.* = std.ascii.toUpper(c.*);
+}
+
+const instance = plumplugin.plugin.Plugin{ .name = "upper", .hook = .BeforeSave, .run = run };
+
+comptime {
+    plumplugin.exportPlugin(&instance);
+}
+```
+
+Build it as a shared library, pointing at the same copy of the `plumplugin` source that the server uses:
+
+```bash
+zig build-lib -dynamic --dep plumplugin -Mroot=upper.zig \
+    -Mplumplugin=/path/to/plumplugin/src/root.zig --name upper
+```
+
+> **Build plugins with the same Zig version, `plumplugin` source and build mode as the server.** A plugin runs its own compiled copy of the trie code on the server's memory. `zig build` and the command above both default to Debug. At startup the server rejects a library whose fingerprint differs, which covers the interface version, Zig version, build mode and type sizes. It cannot detect every difference. For example, a change to the trie code that keeps the sizes the same goes unnoticed unless `abi_version` is increased. Plugins run inside the server process with full access to it, so only load libraries you trust.
+
+### Loading plugins
+
+Add the library name, without `lib` or the extension, to either list in the config:
+
+```toml
+[plugins.eviction]
+srcSet = ["upper"]
+```
+
+PlumCache opens `libupper.dylib` (macOS) or `libupper.so` (Linux) using the system's library search. If it is not in a standard location, set `DYLD_LIBRARY_PATH` (macOS) or `LD_LIBRARY_PATH` (Linux) to its folder. If any listed plugin cannot be loaded, the server does not start.
+
+The `eviction` and `queue` lists only affect load order. Plugins in either list have the same access to the trie.
 
 ## Project layout
 
@@ -124,10 +203,10 @@ If any listed plugin cannot be loaded, the server does not start.
 | `src/server.zig` | Reading a request and writing the reply. |
 | `src/utils/commands.zig` | Command parsing and dispatch. |
 | `src/handlers/` | One handler per command. |
-| `src/core/` | The Plum data structure: store, trie, atoms and intern pool. |
+| `src/core/store.zig` | The store. The trie, atoms and intern pool are in the `plumplugin` package. |
 | `src/orchestrator.zig` | Plugin loading. |
+| `src/core/hooks.zig` | Running plugin hooks. |
 | `src/utils/config/extractor.zig` | Config file reading. |
-| `src/utils/tokenize.zig` | String splitting. |
 | `src/root.zig` | Root of the `plum_lib` module. |
 
 How a request flows through them:
@@ -162,7 +241,7 @@ The `Dockerfile` packages the generated `zig-out/docs` folder with the `zserve` 
 
 - One connection is handled at a time.
 - No persistence, authentication or TLS. The server only listens locally.
-- No eviction or expiry, although nodes record access metadata.
+- No built-in eviction or expiry, although nodes record access metadata that plugins can use.
 - No prefix listing or search command.
-- Plugin hooks are not called.
+- Plugin hooks cannot reject commands or change the length of `key` or `value`. They run only during commands, so there is no background expiry.
 - Deleting a key can leave empty parent nodes in the tree.

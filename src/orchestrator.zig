@@ -1,10 +1,11 @@
 //! Plugin loading.
 //!
-//! The `Orchestrator` loads the libraries listed in the config file. It does not
-//! call plugin hooks yet, so plugins do not affect any operation.
+//! The `Orchestrator` loads the libraries listed in the config file and starts
+//! a worker for each. See `core/hooks.zig` for when hooks run.
 
 const std = @import("std");
 const extractor = @import("utils/config/extractor.zig");
+const hooks = @import("core/hooks.zig");
 const plumplugin = @import("plumplugin");
 
 /// Loads and keeps track of plugins.
@@ -30,11 +31,12 @@ pub const Orchestrator = struct {
         return _orchestrator;
     }
 
-    /// Loads every eviction plugin, then every queue plugin.
+    /// Loads every eviction plugin, then every queue plugin, and starts their
+    /// workers in that order. The orchestrator must then live as long as commands
+    /// are being run.
     ///
     /// Stops at the first library that cannot be loaded and returns the error.
     pub fn loadPlugins(self: *Orchestrator) !void {
-        // TODO: register each plugin's hook so it runs during operations.
         if (@inComptime()) {
             @compileError("Error: Running in comptime");
         }
@@ -44,7 +46,7 @@ pub const Orchestrator = struct {
         const config = parsed.value;
         if (config.plugins.eviction.srcSet.len > 0) {
             for (config.plugins.eviction.srcSet) |src| {
-                std.debug.print("Plugin Eviction: {s}", .{src});
+                std.debug.print("Plugin Eviction: {s}\n", .{src});
                 const plugin = plumplugin.loadPlugin(src) catch |err| {
                     std.debug.print("Error loading plugin: {}\n", .{err});
                     return err;
@@ -55,7 +57,7 @@ pub const Orchestrator = struct {
 
         if (config.plugins.queue.srcSet.len > 0) {
             for (config.plugins.queue.srcSet) |src| {
-                std.debug.print("Plugin Queue: {s}", .{src});
+                std.debug.print("Plugin Queue: {s}\n", .{src});
                 const plugin = plumplugin.loadPlugin(src) catch |err| {
                     std.debug.print("Error loading plugin: {}\n", .{err});
                     return err;
@@ -63,5 +65,7 @@ pub const Orchestrator = struct {
                 try self.plugins.append(self.__mainInit.gpa, plugin);
             }
         }
+
+        try hooks.start(self.__mainInit.io, self.__mainInit.gpa, self.plugins.items);
     }
 };

@@ -7,14 +7,16 @@
 //!     └── collection         PlumTrie of PlumAtom nodes
 //! ```
 //!
-//! Call `InitPlumStore` once at startup, then use `GetPlumStore`. The store has no
-//! locking, so it must not be used from several threads at once.
+//! The trie, atoms and intern pool come from the `plumplugin` package.
+//!
+//! Call `InitPlumStore` once at startup, then use `GetPlumStore`.
+//! The trie is not thread-safe. Only the thread running commands may use it;
+//! plugin hooks work on snapshots.
 
 const std = @import("std");
-const atom = @import("atom.zig");
-const trie = @import("trie.zig");
-const intern = @import("intern.zig");
-const tokenize = @import("../utils/tokenize.zig");
+const plumplugin = @import("plumplugin");
+const trie = plumplugin.trie;
+const intern = plumplugin.intern;
 
 /// The pool created by the most recent `Store.init`. Each `Store` also keeps its
 /// own pointer, in `Store.interner`.
@@ -74,7 +76,7 @@ const Store = struct {
     }
 
     /// Removes `key` and every key under it.
-    pub fn delete(self: *Store, key: []const u8) error{KeyNotFound}!void {
+    pub fn delete(self: *Store, key: []const u8) error{ KeyNotFound, OutOfMemory }!void {
         try self.collection.delete(key);
     }
 };
@@ -112,6 +114,8 @@ pub const PlumStore = struct {
     __proc: std.process.Init,
     /// The backend holding all data.
     primary_store: Store,
+    /// The latest reply copied with `keepReply`.
+    reply: ?[]u8 = null,
 
     /// Creates an empty store that splits keys on `delimiter`. Returns
     /// `error.EmptyDelimiter` if it is empty.
@@ -126,7 +130,17 @@ pub const PlumStore = struct {
     ///
     /// For the global store, the caller must also destroy the `PlumStore` itself.
     pub fn deinit(self: *PlumStore) void {
+        if (self.reply) |reply| self.__proc.gpa.free(reply);
         self.primary_store.deinit();
+    }
+
+    /// Copies `value` so that it stays readable if the trie changes. The copy is
+    /// valid until the next call.
+    pub fn keepReply(self: *PlumStore, value: []const u8) error{OutOfMemory}![]const u8 {
+        const copy = try self.__proc.gpa.dupe(u8, value);
+        if (self.reply) |old| self.__proc.gpa.free(old);
+        self.reply = copy;
+        return copy;
     }
 
     /// Stores a copy of `value` at `key`, replacing any existing value.
@@ -153,7 +167,7 @@ pub const PlumStore = struct {
     /// Removes `key` and every key under it.
     ///
     /// Returns `error.KeyNotFound` if the path does not exist.
-    pub fn delete(self: *PlumStore, key: []const u8) error{KeyNotFound}!void {
+    pub fn delete(self: *PlumStore, key: []const u8) error{ KeyNotFound, OutOfMemory }!void {
         try self.primary_store.delete(key);
     }
 };

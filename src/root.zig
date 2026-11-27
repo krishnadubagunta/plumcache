@@ -8,6 +8,7 @@
 //! - `handlers`: one handler per command.
 //! - `tokenize`: string splitting.
 //! - `orchestration`: plugin loading.
+//! - `hooks`: running plugin hooks around store operations.
 //! - `config`: reading the TOML config file.
 //!
 //! ## The Plum data structure
@@ -25,12 +26,14 @@
 pub const store = @import("core/store.zig");
 pub const commands = @import("utils/commands.zig");
 pub const handlers = @import("handlers/handler.zig");
-pub const tokenize = @import("utils/tokenize.zig");
+pub const tokenize = @import("plumplugin").tokenize;
 pub const orchestration = @import("orchestrator.zig");
 pub const config = @import("utils/config/extractor.zig");
+pub const hooks = @import("core/hooks.zig");
 
 test {
     _ = store;
+    _ = hooks;
 }
 
 test "commands with missing arguments return ERROR" {
