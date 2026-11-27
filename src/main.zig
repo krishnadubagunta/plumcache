@@ -1,37 +1,112 @@
-//! This module contains the `main` function, the entry point of the PlumCache server application.
+//! The PlumCache server.
 //!
-//! The `main` function is responsible for:
-//! 1. Initializing the necessary components of PlumCache, such as the orchestrator and the store.
-//! 2. Setting up and starting the TCP server to listen for incoming client connections.
-//! 3. Continuously accepting new client connections and delegating their handling to the `server.handleConnection` function.
-//!
-//! This file adheres to the Zig convention where `main.zig` hosts the primary executable logic.
+//! At startup it reads the config, loads plugins and creates the store. It then
+//! accepts connections on `127.0.0.1` and handles them one at a time.
+
 const std = @import("std");
 const lib = @import("plum_lib");
 const server = @import("server.zig");
 
-pub fn createOrchestrator(allocator: std.mem.Allocator) !lib.orchestration.Orchestrator {
-    return lib.orchestration.Orchestrator.init(allocator);
+/// Creates the plugin orchestrator.
+pub fn createOrchestrator(mainInit: std.process.Init) !lib.orchestration.Orchestrator {
+    return lib.orchestration.Orchestrator.init(mainInit);
 }
 
-pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const address = try std.net.Address.parseIp("127.0.0.1", 8080);
-    var orchestrator = try createOrchestrator(allocator);
+/// Builds the address the server listens on, using the port from the config file.
+fn listenAddress(mainInit: std.process.Init) !std.Io.net.IpAddress {
+    const parsed = try lib.config.Configurator.init(mainInit).readFromFile();
+    defer parsed.deinit();
+    return std.Io.net.IpAddress.parse("127.0.0.1", parsed.value.port);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const address = try listenAddress(init);
+    var orchestrator = try createOrchestrator(init);
     try orchestrator.loadPlugins();
-    try lib.store.InitPlumStore(allocator);
+    const parsed = try lib.config.Configurator.init(init).readFromFile();
+    defer parsed.deinit();
+    try lib.store.InitPlumStore(init, parsed.value.delimiter);
 
-    var listener = try address.listen(.{
-        .reuse_address = true,
-    });
+    var listener = try address.listen(init.io, .{ .reuse_address = true });
 
-    std.debug.print("Listening on 127.0.0.1:8080\n", .{});
+    std.debug.print("Listening on 127.0.0.1:{d}\n", .{address.getPort()});
 
     while (true) {
-        const conn = listener.accept() catch |err| {
+        const conn = listener.accept(init.io) catch |err| {
             std.debug.print("Error accepting connection: {}\n", .{err});
             continue;
         };
-        try server.handleConnection(conn.stream);
+        // A failure on one connection must not stop the server.
+        server.handleConnection(init, conn) catch |err| {
+            std.debug.print("Error handling connection: {}\n", .{err});
+        };
     }
+}
+
+test "listen address uses the port from the config file" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "config.toml",
+        .data =
+        \\port = 18081
+        \\delimiter = ":"
+        \\[plugins.eviction]
+        \\srcSet = []
+        \\[plugins.queue]
+        \\srcSet = []
+        ,
+    });
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("CONFIG_FILE_PATH", path);
+
+    const address = try listenAddress(.{
+        .minimal = undefined,
+        .arena = undefined,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .environ_map = &env,
+        .preopens = undefined,
+    });
+    try testing.expectEqual(@as(u16, 18081), address.getPort());
+}
+
+test "delimiter defaults to ':' when the config omits it" {
+    const testing = std.testing;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "config.toml",
+        .data =
+        \\port = 18081
+        \\[plugins.eviction]
+        \\srcSet = []
+        \\[plugins.queue]
+        \\srcSet = []
+        ,
+    });
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("CONFIG_FILE_PATH", path);
+
+    const parsed = try lib.config.Configurator.init(.{
+        .minimal = undefined,
+        .arena = undefined,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .environ_map = &env,
+        .preopens = undefined,
+    }).readFromFile();
+    defer parsed.deinit();
+    try testing.expectEqualStrings(":", parsed.value.delimiter);
 }

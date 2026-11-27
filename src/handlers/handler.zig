@@ -1,9 +1,4 @@
-//! This module serves as a central hub for all command handlers in PlumCache.
-//!
-//! It imports and exposes the individual handler modules (`ping`, `set`, `get`, etc.),
-//! providing a single, organized point of access for the command execution layer.
-//! This design keeps the command parsing and execution logic decoupled from the
-//! specific implementations of each command.
+//! The command handlers, one module per command.
 
 const std = @import("std");
 
@@ -13,3 +8,5 @@ pub const ping = @import("ping.zig");
 pub const set = @import("set.zig");
 /// Handles the GET command.
 pub const get = @import("get.zig");
+/// Handles the DELETE command.
+pub const delete = @import("delete.zig");

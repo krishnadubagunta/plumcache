@@ -1,83 +1,47 @@
-//! This module defines the Orchestrator, a central component in PlumCache
-//! responsible for managing the entire lifecycle of plugins.
+//! Plugin loading.
 //!
-//! The Orchestrator acts as an extensibility manager, enabling dynamic discovery,
-//! loading, initialization, and coordination of various plugins. It serves
-//! as the bridge between the core database functionality and external
-//! extensions, allowing PlumCache to be customized and expanded without
-//! altering its core codebase.
-//!
-//! Key responsibilities include:
-//! - **Plugin Discovery**: Identifying available plugins based on configuration.
-//! - **Plugin Loading**: Loading plugin binaries or modules into memory.
-//! - **Plugin Initialization**: Setting up plugins and preparing them for execution.
-//! - **Hook Management**: Registering plugin functions to specific hooks within
-//!   the PlumCache operation lifecycle (e.g., `BeforeSave`, `AfterGet`).
-//! - **Dependency Resolution**: (Future) Managing inter-plugin dependencies.
-//! - **Execution Order**: (Future) Ensuring plugins run in a defined order.
-//!
-//! By centralizing plugin management, the Orchestrator ensures a robust and
-//! flexible architecture for extending PlumCache's capabilities.
+//! The `Orchestrator` loads the libraries listed in the config file. It does not
+//! call plugin hooks yet, so plugins do not affect any operation.
+
 const std = @import("std");
 const extractor = @import("utils/config/extractor.zig");
 const plumplugin = @import("plumplugin");
 
-/// `Orchestrator` is the central component responsible for managing the plugin ecosystem.
-///
-/// It handles plugin discovery, loading, initialization, and hooks management,
-/// creating a bridge between the core functionality and extension points.
+/// Loads and keeps track of plugins.
 pub const Orchestrator = struct {
-    /// Memory allocator used for dynamic allocations within the orchestrator
-    allocator: std.mem.Allocator,
-    /// Managed list of active plugins that have been loaded into the system
+    /// Process context used for allocation and for reading the config.
+    __mainInit: std.process.Init,
+    /// The loaded plugins.
     plugins: std.ArrayListUnmanaged(*const plumplugin.plugin.Plugin),
 
-    /// Initializes a new `Orchestrator` instance with the provided allocator.
-    ///
-    /// This function sets up the basic orchestrator structure but doesn't yet
-    /// load or initialize plugins. The plugin loading process would typically be
-    /// driven by configuration settings (commented out in the current implementation).
-    ///
-    /// Parameters:
-    ///   - `allocator`: Memory allocator to use for orchestrator-related allocations.
-    ///
-    /// Returns:
-    ///   - A new `Orchestrator` instance.
-    ///
-    /// Note: The current implementation initializes the orchestrator but doesn't
-    /// retain a reference to it, which would need to be addressed for actual use.
-    pub fn init(allocator: std.mem.Allocator) !Orchestrator {
-        const configurator = extractor.Configurator.init(allocator);
-        const config = try configurator.readFromFile();
-        const pluginsLen = config.plugins.eviction.srcSet.len + config.plugins.eviction.srcSet.len;
+    /// Reads the config and reserves room for the listed plugins, without loading
+    /// them.
+    pub fn init(mainInit: std.process.Init) !Orchestrator {
+        const configurator = extractor.Configurator.init(mainInit);
+        const parsed = try configurator.readFromFile();
+        defer parsed.deinit();
+        const config = parsed.value;
+        const pluginsLen = config.plugins.eviction.srcSet.len + config.plugins.queue.srcSet.len;
         const _orchestrator = Orchestrator{
-            .allocator = allocator,
-            .plugins = std.ArrayListUnmanaged(*const plumplugin.plugin.Plugin).initCapacity(allocator, pluginsLen) catch unreachable,
+            .__mainInit = mainInit,
+            .plugins = std.ArrayListUnmanaged(*const plumplugin.plugin.Plugin).initCapacity(mainInit.gpa, pluginsLen) catch unreachable,
         };
 
         return _orchestrator;
     }
 
-    /// Loads plugins based on configuration settings.
+    /// Loads every eviction plugin, then every queue plugin.
     ///
-    /// This would typically:
-    /// 1. Read plugin information from configuration
-    /// 2. Download or locate plugin binary files
-    /// 3. Load them into memory
-    /// 4. Initialize each plugin
-    /// 5. Register their hooks with the appropriate systems
-    ///
-    /// Currently this function is stubbed out for future implementation.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `Orchestrator` instance.
+    /// Stops at the first library that cannot be loaded and returns the error.
     pub fn loadPlugins(self: *Orchestrator) !void {
-        // TODO: Implement plugin loading logic here.
+        // TODO: register each plugin's hook so it runs during operations.
         if (@inComptime()) {
             @compileError("Error: Running in comptime");
         }
-        const configurator = extractor.Configurator.init(self.allocator);
-        const config = try configurator.readFromFile();
+        const configurator = extractor.Configurator.init(self.__mainInit);
+        const parsed = try configurator.readFromFile();
+        defer parsed.deinit();
+        const config = parsed.value;
         if (config.plugins.eviction.srcSet.len > 0) {
             for (config.plugins.eviction.srcSet) |src| {
                 std.debug.print("Plugin Eviction: {s}", .{src});
@@ -85,7 +49,7 @@ pub const Orchestrator = struct {
                     std.debug.print("Error loading plugin: {}\n", .{err});
                     return err;
                 };
-                try self.plugins.append(self.allocator, plugin);
+                try self.plugins.append(self.__mainInit.gpa, plugin);
             }
         }
 
@@ -96,7 +60,7 @@ pub const Orchestrator = struct {
                     std.debug.print("Error loading plugin: {}\n", .{err});
                     return err;
                 };
-                try self.plugins.append(self.allocator, plugin);
+                try self.plugins.append(self.__mainInit.gpa, plugin);
             }
         }
     }

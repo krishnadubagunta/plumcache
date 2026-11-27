@@ -1,33 +1,23 @@
-//! This module provides string tokenization functionality for PlumCache.
-//!
-//! It offers a simplified interface over Zig's standard library tokenization,
-//! allowing for consistent tokenization across the codebase while providing
-//! sensible defaults for delimiters.
+//! String splitting, used for both command lines and keys.
 
 const std = @import("std");
 
-/// Tokenizes an input string using the specified delimiter or a default one.
+/// The key segment separator used unless the config sets another.
+pub const default_delimiter = ":";
+
+/// Returns an iterator over the non-empty parts of `input`.
 ///
-/// This function provides a simplified interface to Zig's `std.mem.tokenizeSequence`.
-/// If no delimiter is provided, it defaults to "*", which is useful for many
-/// PlumCache operations that use namespaced keys.
+/// `delimiter` defaults to `default_delimiter`. The iterator refers to
+/// `input`, which must outlive it.
 ///
-/// Parameters:
-///   - `input`: The string to tokenize.
-///   - `delimiter`: An optional delimiter string. If null, defaults to "*".
-///
-/// Returns:
-///   - A token iterator that can be used to iterate through the tokens.
-///
-/// Example:
-///   ```
-///   var tokens = Tokenize("user:1001:name", ":");
-///   const namespace = tokens.next(); // "user"
-///   const id = tokens.next();        // "1001"
-///   const field = tokens.next();     // "name"
-///   ```
+/// ```
+/// var tokens = Tokenize("user:1001:name", null);
+/// _ = tokens.next(); // "user"
+/// _ = tokens.next(); // "1001"
+/// _ = tokens.next(); // "name"
+/// ```
 pub fn Tokenize(input: []const u8, delimiter: ?[]const u8) std.mem.TokenIterator(u8, .sequence) {
-    const d = delimiter orelse "*";
+    const d = delimiter orelse default_delimiter;
     const tokens = std.mem.tokenizeSequence(u8, input, d);
     return tokens;
 }

@@ -1,195 +1,168 @@
 # PlumCache
 
-A high-performance, plugin-managed in-memory key-value store with a trie-based architecture.
+An in-memory key-value store written in Zig. Data is kept in the **Plum** data structure: a trie of key segments with shared, interned strings.
 
-PlumCache is designed as a flexible, extensible in-memory data store that leverages a trie (prefix tree) data structure for efficient key operations. The system features a plugin architecture that allows for dynamic extension of functionality through modular components.
+PlumCache is under active development. See [Current limitations](#current-limitations) before relying on it.
 
-## Architecture Overview
+## The Plum data structure
 
-PlumCache is built around several core components:
+Keys are split on `:` by default. Each segment is one level of the tree, so related keys share a branch. For `user:1001:name`, `user:1001:email` and `user:1002:name`:
 
-- **Core Engine**: The main trie-based storage engine that handles data operations
-- **Plugin System**: Extensible architecture for adding custom functionality
-- **Command Processing**: Unified command interface with parsing and validation
-- **Handler Layer**: Request/response handling with plugin integration
-- **Orchestrator**: Coordinates between components and manages plugin lifecycle
-
-## Key Features
-
-- **Trie-Based Storage**: Efficient prefix-based key operations with O(m) complexity where m is the key length, enabling fast lookups, insertions, and prefix queries
-- **Plugin Architecture**: Dynamic loading and management of plugins to extend database functionality without core modifications
-- **In-Memory Performance**: Optimized for speed with all data kept in memory
-- **Namespaced Keys**: Support for hierarchical data organization using `:` as a separator
-- **Command Tokenization**: Robust parsing system for command processing
-- **Modular Design**: Clean separation of concerns for maintainability
-- **Simple Text Protocol**: Easy-to-use text-based communication protocol
-
-## Module Structure
-
-### Core Components
-- `plum`: Main storage engine implementing the trie data structure
-- `orchestration`: Plugin lifecycle management and component coordination
-
-### Utilities
-- `commands`: Command definitions and validation logic
-- `tokenize`: Command parsing and tokenization utilities
-
-### Interface Layer
-- `handlers`: Request processing and response generation
-
-## Building
-
-To build the project, you need to have Zig installed. Then, run the following command:
-
-```bash
-zig build
+```mermaid
+flowchart LR
+    root(["root"]) --> user(["user"])
+    user --> a(["1001"])
+    user --> b(["1002"])
+    a --> n1["name = Alice"]
+    a --> e["email = alice@example.com"]
+    b --> n2["name = Bob"]
 ```
 
-This will create an executable at `zig-out/bin/plum`.
+See [docs/architecture.md](docs/architecture.md) for the types involved, string interning, how each operation works and key edge cases.
 
-## Running
+## Requirements
 
-You can run the server in two ways:
+- Zig 0.17.1 or later
+- macOS or Linux (plugins load `.dylib` or `.so` files)
 
-1. Using the `run` step from the build script:
-   ```bash
-   zig build run
-   ```
+## Quick start
 
-2. Running the executable directly:
-   ```bash
-   ./zig-out/bin/plum
-   ```
-
-The server will start and listen on `127.0.0.1:7379` (default port).
-
-## Usage Examples
-
-### 1. Start the PlumCache Server
-
-Build and run the server binary (default port: `7379`):
+From the project folder:
 
 ```bash
 zig build run
 ```
 
-The server will listen on `127.0.0.1:7379`.
-
-### 2. Connect with Netcat
-
-You can interact with PlumCache directly using `netcat`:
+The server prints `Listening on 127.0.0.1:8080`. In another terminal:
 
 ```bash
-nc 127.0.0.1 7379
+echo "PING" | nc 127.0.0.1 8080                       # PONG
+echo "SET user:1001:name Alice" | nc 127.0.0.1 8080   # OK
+echo "GET user:1001:name" | nc 127.0.0.1 8080         # Alice
+echo "DELETE user:1001" | nc 127.0.0.1 8080           # OK
+echo "GET user:1001:name" | nc 127.0.0.1 8080         # NOT_FOUND
 ```
 
-Once connected, you can issue commands line by line:
+`zig build` alone puts the executable at `zig-out/bin/plum`. Start it from a folder that contains `default_config.toml`, or set `CONFIG_FILE_PATH`.
 
-```text
-PING
-+PONG
+Data lives only in memory and is lost when the server stops.
 
-SET user:1001:name Alice
-+OK
+## Protocol
 
-GET user:1001:name
-$5
-Alice
+PlumCache uses a plain-text protocol over TCP.
 
-SET session:token abc123
-+OK
+- **One command per connection.** The server reads once, replies and closes the connection. The single read is intentional: it is meant to avoid race conditions in a multi-threaded design.
+- **Send each command in a single write**, at most 1024 bytes. Anything that does not arrive in that first read is not processed.
+- **Replies have no framing and no trailing newline.** The connection closing marks the end of a reply.
+- **Command names are case-sensitive.** An unknown command closes the connection without a reply.
+- **Spaces separate arguments.** Keys and values cannot contain spaces. Extra arguments are ignored, so `SET k hello world` stores `hello`.
 
-GET session:token
-$6
-abc123
-```
+Because replies are plain strings, a stored value of `OK`, `NOT_FOUND` or `ERROR` looks the same as that status.
 
-### 3. Using Plugins (Example: TTL)
-
-If the TTL plugin is registered, you can set keys with expiration:
-
-```text
-SET cache:item1 value EX 5
-+OK
-
-GET cache:item1
-$5
-value
-
-# after 5 seconds
-GET cache:item1
-$-1
-```
-
-### 4. Prefix / Trie Features
-
-PlumCache's trie-based storage allows efficient prefix operations. Example command (if supported by installed plugin):
-
-```text
-KEYS user:*
-*1
-user:1001:name
-```
-
-### 5. Exit
-
-Simply close the netcat session with `Ctrl+D` or `Ctrl+C`.
+The server currently handles one connection at a time, so an idle client delays all others until it sends data or disconnects.
 
 ## Commands
 
-| Command | Description | Example |
-| --- | --- | --- |
-| `PING` | Checks if the server is running. | `echo "PING" \| nc 127.0.0.1 7379` |
-| `SET <key> <value>` | Stores a key-value pair. | `echo "SET mykey myvalue" \| nc 127.0.0.1 7379` |
-| `GET <key>` | Retrieves the value for a key. | `echo "GET mykey" \| nc 127.0.0.1 7379` |
-| `SET <namespace>:<key> <value>` | Stores a key-value pair in a namespace. | `echo "SET users:1001:name Alice" \| nc 127.0.0.1 7379` |
-| `GET <namespace>:<key>` | Retrieves the value for a key in a namespace. | `echo "GET users:1001:name" \| nc 127.0.0.1 7379` |
-| `DELETE <key>` | **Not implemented.** | N/A |
+| Command | Reply |
+| --- | --- |
+| `PING` | `PONG` |
+| `SET <key> <value>` | `OK`. `ERROR` if the key or value is missing, or memory runs out. |
+| `GET <key>` | The value, or `NOT_FOUND`. `ERROR` if the key is missing. |
+| `DELETE <key>` | `OK`, or `NOT_FOUND`. `ERROR` if the key is missing. |
+
+`DELETE` removes the key **and every key under it**. `DELETE user` removes `user:1001:name` too, and returns `OK` even if `user` never had a value of its own.
 
 ## Configuration
 
-PlumCache can be configured using a TOML file. By default, it looks for a `default_config.toml` file in the current directory. You can also specify a different configuration file by setting the `CONFIG_FILE_PATH` environment variable.
+PlumCache reads `./default_config.toml`, relative to the folder you start it from. Set `CONFIG_FILE_PATH` to use another file:
 
-The configuration file can be used to set the `port`, `delimiter`, and `plugins`.
+```bash
+CONFIG_FILE_PATH=/path/to/config.toml ./zig-out/bin/plum
+```
 
-**Note:** The configuration system is currently under development and not fully implemented.
+The default file:
 
-## Plugin System
+```toml
+port = 8080
+delimiter = ":"
 
-PlumCache has a plugin system that is managed by an Orchestrator. The Orchestrator is responsible for loading, initializing, and registering plugins. The plugin system is designed to allow for extending the functionality of PlumCache with features like different eviction policies and command queues.
+[plugins.eviction]
+srcSet = []
 
-Plugins can extend PlumCache functionality by implementing the plugin interface. The orchestrator manages plugin lifecycle, dependency resolution, and ensures proper integration with the core engine.
+[plugins.queue]
+srcSet = []
+```
 
-**Note:** The plugin system is currently under development and not fully implemented.
+| Setting | Meaning |
+| --- | --- |
+| `port` | TCP port, from 0 to 65535. The host is always `127.0.0.1`. |
+| `delimiter` | The string that splits keys into levels. Optional, `:` by default. It cannot be empty. Avoid spaces, which separate command arguments. |
+| `plugins.eviction.srcSet` | Names of eviction plugins to load. |
+| `plugins.queue.srcSet` | Names of queue plugins to load. |
+
+All settings except `delimiter` are required. The server does not start if the file is missing, lacks a required setting or has an invalid value.
+
+## Plugins
+
+Plugin support is **partial**: libraries are loaded at startup, but their hooks are never called, so a plugin cannot change how the server behaves yet.
+
+For each name in a `srcSet`, PlumCache opens `lib<name>.dylib` (macOS) or `lib<name>.so` (Linux) using the system's library search, then calls its exported `load` function. That function returns a pointer to a `Plugin`, defined by the [plumplugin](https://github.com/krishnadubagunta/plumplugin) package:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Plugin name. |
+| `hook` | One of `BeforeGet`, `BeforeSave`, `BeforeDelete`, `AfterGet`, `AfterSave` or `AfterDelete`. |
+| `run` | Function that receives a key and a value. |
+
+If any listed plugin cannot be loaded, the server does not start.
+
+## Project layout
+
+| Path | Contents |
+| --- | --- |
+| `src/main.zig` | Startup and the accept loop. |
+| `src/server.zig` | Reading a request and writing the reply. |
+| `src/utils/commands.zig` | Command parsing and dispatch. |
+| `src/handlers/` | One handler per command. |
+| `src/core/` | The Plum data structure: store, trie, atoms and intern pool. |
+| `src/orchestrator.zig` | Plugin loading. |
+| `src/utils/config/extractor.zig` | Config file reading. |
+| `src/utils/tokenize.zig` | String splitting. |
+| `src/root.zig` | Root of the `plum_lib` module. |
+
+How a request flows through them:
+
+```mermaid
+flowchart LR
+    C["Client"] --> S["server.zig"]
+    S --> P["commands.zig"]
+    P --> H["handlers"]
+    H --> PS["PlumStore"]
+    PS --> T["PlumTrie"]
+    S -- reply --> C
+```
 
 ## Testing
-
-To run the tests, use the `test` step from the build script:
 
 ```bash
 zig build test
 ```
 
-## Documentation
-
-To generate the documentation, use the `docs` step from the build script:
+## API documentation
 
 ```bash
 zig build docs
 ```
 
-The documentation will be generated in the `zig-out/docs` directory.
+This generates Zig's API reference from the source comments into `zig-out/docs`, then runs `scripts/copy_docs.sh` with `sudo` to apply the PlumCache page template, so it may ask for your password. The script always writes to `zig-out/docs`, even if you choose a different install prefix.
 
-## Development Status
+The `Dockerfile` packages the generated `zig-out/docs` folder with the `zserve` web server on port 8080. It serves the documentation only, not the cache. Generate the docs before building the image.
 
-This is an active development project focused on creating a production-ready in-memory database with plugin capabilities. Current development priorities include plugin API stabilization, performance optimization, and comprehensive testing coverage.
+## Current limitations
 
-## Future Work
-
-- Implementation of a secondary store for less frequently accessed data
-- Implementation of the `DELETE` command
-- Complete the plugin system
-- Complete the configuration system
-- Plugin API stabilization
-- Performance optimization
-- Comprehensive testing coverage
+- One connection is handled at a time.
+- No persistence, authentication or TLS. The server only listens locally.
+- No eviction or expiry, although nodes record access metadata.
+- No prefix listing or search command.
+- Plugin hooks are not called.
+- Deleting a key can leave empty parent nodes in the tree.

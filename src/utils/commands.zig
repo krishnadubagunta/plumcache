@@ -1,13 +1,9 @@
-//! This module is responsible for parsing, defining, and executing the commands
-//! supported by PlumCache. It acts as a bridge between the raw command strings
-//! received from the client and the corresponding handler functions that implement
-//! the command logic.
+//! The commands PlumCache supports: parsing names and dispatching to handlers.
 
 const std = @import("std");
 const handlers = @import("../handlers/handler.zig");
 
-/// `Command` is an enumeration of all the commands supported by PlumCache.
-/// This allows for type-safe handling of commands throughout the system.
+/// The supported commands.
 pub const Command = enum {
     PING,
     SET,
@@ -15,16 +11,7 @@ pub const Command = enum {
     DELETE,
 };
 
-/// `ParseCommand` converts a raw command string into a `Command` enum variant.
-///
-/// It performs a case-sensitive comparison of the input string against the known commands.
-///
-/// Parameters:
-///   - `cmd`: The command string to parse (e.g., "PING", "SET").
-///
-/// Returns:
-///   - An optional `Command`. Returns the corresponding enum variant if the command is recognized,
-///     otherwise returns `null`.
+/// Returns the command named by `cmd`, or `null`. Names are case-sensitive.
 pub fn ParseCommand(cmd: []const u8) ?Command {
     // Log the command string being parsed for debugging purposes.
     std.debug.print("Parsing command: {s}\n", .{cmd});
@@ -37,30 +24,10 @@ pub fn ParseCommand(cmd: []const u8) ?Command {
     return null;
 }
 
-/// `ExecuteCommand` dispatches a parsed command to its corresponding handler function.
+/// Runs `cmd` with the space-separated arguments in `args` and returns the reply.
 ///
-/// It takes a `Command` variant and its arguments, and invokes the appropriate logic
-/// from the `handlers` module.
-///
-/// Parameters:
-///   - `cmd`: The `Command` enum variant to execute.
-/// `ExecuteCommand` dispatches a parsed command to its corresponding handler function.
-///
-/// This function takes a recognized `Command` enum variant and its associated arguments,
-/// then invokes the appropriate command-specific logic from the `handlers` module.
-/// It acts as the central router for all client commands.
-///
-/// Parameters:
-///   - `cmd`: The `Command` enum variant representing the client's request (e.g., `Command.PING`).
-///            This is obtained from `ParseCommand`.
-///   - `args`: A slice of `u8` containing the raw arguments for the command. This string is passed
-///             directly to the specific handler function for further parsing if required.
-///
-/// Returns:
-///   - A slice of `u8` representing the response string to be sent back to the client.
-///     For commands that succeed, this will typically be "OK", a retrieved value, or "PONG".
-///     Returns "ERROR" if the command handler encounters an error (e.g., `error.OutOfMemory`)
-///     or if the command is recognized but its functionality is not yet implemented.
+/// The reply is `PONG`, `OK`, `NOT_FOUND`, `ERROR` or a stored value. A stored
+/// value is only valid until its key is overwritten or deleted.
 pub fn ExecuteCommand(cmd: Command, args: []const u8) []const u8 {
     // Log the command being executed and its arguments for debugging purposes.
     std.debug.print("Executing command: {any}, with args: \"{s}\"\n", .{ cmd, args });
@@ -74,12 +41,7 @@ pub fn ExecuteCommand(cmd: Command, args: []const u8) []const u8 {
         Command.SET => return handlers.set.Set(args) catch return "ERROR",
         // Handle the GET command: call the `get.Get` handler with the provided arguments.
         Command.GET => return handlers.get.Get(args),
-        // Handle the DELETE command: currently marked as not implemented.
-        Command.DELETE => {
-            // Log a message indicating that the DELETE command is not yet implemented.
-            std.debug.print("DELETE command not implemented yet.\n", .{});
-            // Return an "ERROR" response to the client.
-            return "ERROR";
-        },
+        // Handle the DELETE command: call the `delete.Delete` handler with the provided arguments.
+        Command.DELETE => return handlers.delete.Delete(args),
     }
 }

@@ -1,124 +1,63 @@
-//! PlumCache
-//! A high-performance, plugin-managed in-memory key-value store with a trie-based architecture.
+//! PlumCache: an in-memory key-value store built on the Plum data structure,
+//! a trie of key segments with interned strings.
 //!
-//! PlumCache is designed as a flexible, extensible in-memory data store that leverages a trie
-//! (prefix tree) data structure for efficient key operations. The system features a plugin
-//! architecture that allows for dynamic extension of functionality through modular components.
+//! This is the root of the `plum_lib` module.
 //!
-//! ## Architecture Overview
+//! - `store`: the public key-value interface, `PlumStore`.
+//! - `commands`: parsing and dispatching client commands.
+//! - `handlers`: one handler per command.
+//! - `tokenize`: string splitting.
+//! - `orchestration`: plugin loading.
+//! - `config`: reading the TOML config file.
 //!
-//! PlumCache is built around several core components:
-//! - **Core Engine**: The main trie-based storage engine that handles data operations
-//! - **Plugin System**: Extensible architecture for adding custom functionality
-//! - **Command Processing**: Unified command interface with parsing and validation
-//! - **Handler Layer**: Request/response handling with plugin integration
-//! - **Orchestrator**: Coordinates between components and manages plugin lifecycle
+//! ## The Plum data structure
 //!
-//! ## Key Features
+//! Keys are split on `:` by default, and each segment is one level of the trie. See
+//! `store.PlumStore` for the interface. The repository's `docs/architecture.md`
+//! has diagrams and a full description.
 //!
-//! - **Trie-Based Storage**: Efficient prefix-based key operations with O(m) complexity
-//!   where m is the key length, enabling fast lookups, insertions, and prefix queries
-//! - **Plugin Architecture**: Dynamic loading and management of plugins to extend
-//!   database functionality without core modifications
-//! - **In-Memory Performance**: Optimized for speed with all data kept in memory
-//! - **Command Tokenization**: Robust parsing system for command processing
-//! - **Modular Design**: Clean separation of concerns for maintainability
+//! ## Protocol
 //!
-//! ## Module Structure
-//!
-//! ### Core Components
-//! - `plum`: Main storage engine implementing the trie data structure
-//! - `orchestration`: Plugin lifecycle management and component coordination
-//!
-//! ### Utilities
-//! - `commands`: Command definitions and validation logic
-//! - `tokenize`: Command parsing and tokenization utilities
-//!
-//! ### Interface Layer
-//! - `handlers`: Request processing and response generation
-//!
-//! ## Development Status
-//!
-//! This is an active development project focused on creating a production-ready
-//! in-memory database with plugin capabilities. Current development priorities
-//! include plugin API stabilization, performance optimization, and comprehensive
-//! testing coverage.
-//!
-//! ## Plugin Development
-//!
-//! Plugins can extend PlumCache functionality by implementing the plugin interface.
-//! The orchestrator manages plugin lifecycle, dependency resolution, and
-//! ensures proper integration with the core engine.
-//!
-//! ## Usage Examples
-//!
-//! ### 1. Start the PlumCache Server
-//! Build and run the server binary (default port: `7379`):
-//!
-//! ```bash
-//! zig build run
-//! ```
-//!
-//! The server will listen on `127.0.0.1:7379`.
-//!
-//! ### 2. Connect with Netcat
-//! You can interact with PlumCache directly using `netcat`:
-//!
-//! ```bash
-//! nc 127.0.0.1 7379
-//! ```
-//!
-//! Once connected, you can issue commands line by line:
-//!
-//! ```text
-//! PING
-//! +PONG
-//!
-//! SET user:1001:name Alice
-//! +OK
-//!
-//! GET user:1001:name
-//! $5
-//! Alice
-//!
-//! SET session:token abc123
-//! +OK
-//!
-//! GET session:token
-//! $6
-//! abc123
-//! ```
-//!
-//! ### 3. Using Plugins (Example: TTL)
-//! If the TTL plugin is registered, you can set keys with expiration:
-//!
-//! ```text
-//! SET cache:item1 value EX 5
-//! +OK
-//!
-//! GET cache:item1
-//! $5
-//! value
-//!
-//! # after 5 seconds
-//! GET cache:item1
-//! $-1
-//! ```
-//!
-//! ### 4. Prefix / Trie Features
-//! PlumCache’s trie-based storage allows efficient prefix operations.
-//! Example command (if supported by installed plugin):
-//!
-//! ```text
-//! KEYS user:*
-//! *1
-//! user:1001:name
-//! ```
-//!
-//! ### 5. Exit
-//! Simply close the netcat session with `Ctrl+D` or `Ctrl+C`.
+//! The server takes one command per TCP connection: `PING`, `SET <key> <value>`,
+//! `GET <key>` or `DELETE <key>`. It replies in plain text and closes the
+//! connection.
+
 pub const store = @import("core/store.zig");
 pub const commands = @import("utils/commands.zig");
 pub const handlers = @import("handlers/handler.zig");
 pub const tokenize = @import("utils/tokenize.zig");
 pub const orchestration = @import("orchestrator.zig");
+pub const config = @import("utils/config/extractor.zig");
+
+test {
+    _ = store;
+}
+
+test "commands with missing arguments return ERROR" {
+    try @import("std").testing.expectEqualStrings("ERROR", commands.ExecuteCommand(.GET, ""));
+    try @import("std").testing.expectEqualStrings("ERROR", commands.ExecuteCommand(.SET, ""));
+    try @import("std").testing.expectEqualStrings("ERROR", commands.ExecuteCommand(.SET, "key"));
+}
+
+test "DELETE command removes a stored key" {
+    const std = @import("std");
+    const testing = std.testing;
+    try store.InitPlumStore(.{
+        .minimal = undefined,
+        .arena = undefined,
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .environ_map = undefined,
+        .preopens = undefined,
+    }, ":");
+    defer {
+        store.GetPlumStore().deinit();
+        testing.allocator.destroy(store.GetPlumStore());
+    }
+
+    try testing.expectEqualStrings("OK", commands.ExecuteCommand(.SET, "key value"));
+    try testing.expectEqualStrings("OK", commands.ExecuteCommand(.DELETE, "key"));
+    try testing.expectEqualStrings("NOT_FOUND", commands.ExecuteCommand(.GET, "key"));
+    try testing.expectEqualStrings("NOT_FOUND", commands.ExecuteCommand(.DELETE, "key"));
+    try testing.expectEqualStrings("ERROR", commands.ExecuteCommand(.DELETE, ""));
+}

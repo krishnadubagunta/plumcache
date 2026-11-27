@@ -1,47 +1,34 @@
-//! This module implements the networking server for PlumCache.
+//! Networking: reads one command from a connection and writes the reply.
 //!
-//! It handles TCP connections, parses incoming commands from clients,
-//! and routes them to the appropriate command handlers. The server acts as
-//! the interface between network clients and the core database functionality.
-//!
-//! The server follows a simple text-based protocol where:
-//! 1. Commands are received as text strings over TCP
-//! 2. Each command is parsed and validated
-//! 3. Commands are executed by the relevant handlers
-//! 4. Responses are sent back to the client
+//! Each connection carries one command, received in a single read of up to 1024
+//! bytes. The single read is intentional: it is meant to avoid race conditions in
+//! a multi-threaded design. The reply is plain text with no trailing newline, and
+//! the connection is closed after it.
+
 const std = @import("std");
 const lib = @import("plum_lib");
 
-/// Handles a single client connection by processing commands and sending responses.
+/// Handles one client connection, then closes it.
 ///
-/// This function:
-/// 1. Reads data from the client connection.
-/// 2. Parses the received command string.
-/// 3. Validates and executes the parsed command using the PlumCache command system.
-/// 4. Sends the generated response back to the client.
+/// Nothing is sent if the client closes without sending data, sends no command,
+/// or sends an unknown command.
 ///
-/// The connection is automatically closed when this function returns,
-/// regardless of whether it completes successfully or errors out, thanks to `defer conn.close()`.
-///
-/// Parameters:
-///   - `conn`: The network stream representing the client connection. This stream is used
-///             for both reading incoming requests and writing outgoing responses.
-///
-/// Errors:
-///   - Can return I/O errors (`error.Io`) from `conn.read` or `conn.writeAll` if there
-///     are issues with network communication.
-///   - Can return other errors propagated from `lib.commands.ExecuteCommand` if a
-///     command handler encounters a problem (e.g., `error.OutOfMemory`).
-pub fn handleConnection(conn: std.net.Stream) !void {
+/// Returns an error if reading from or writing to the connection fails.
+pub fn handleConnection(proc: std.process.Init, conn: std.Io.net.Stream) !void {
     // Ensure the connection is closed when the function exits, regardless of success or failure.
-    defer conn.close();
+    defer conn.close(proc.io);
 
     // Declare a fixed-size buffer to store incoming command data from the client.
     var buf: [1024]u8 = undefined;
-    // Read data from the client stream into the buffer. `bytes_read` indicates how many bytes were actually read.
-    const bytes_read = try conn.read(&buf);
+    // Create a reader that receives into `buf`.
+    var reader = conn.reader(proc.io, &buf);
+    // Wait for data and take whatever has arrived. A client that closes without sending anything is ignored.
+    const request = reader.interface.peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => return,
+        error.ReadFailed => return reader.err.?,
+    };
     // Trim any trailing carriage returns and newlines from the received data to get the clean command line.
-    const line = std.mem.trimRight(u8, buf[0..bytes_read], "\r\n");
+    const line = std.mem.trimEnd(u8, request, "\r\n");
     // Print the received command line for debugging purposes.
     std.debug.print("Line: {s}\n", .{line});
     // Create a token iterator to split the command line into individual tokens (command and arguments)
@@ -63,6 +50,8 @@ pub fn handleConnection(conn: std.net.Stream) !void {
         // Print the generated response for debugging.
         std.debug.print("Response: {s}\n", .{response});
         // Write the response back to the client over the network stream.
-        try conn.writeAll(response);
+        var writer = conn.writer(proc.io, &.{});
+        try writer.interface.writeAll(response);
+        try writer.interface.flush();
     }
 }

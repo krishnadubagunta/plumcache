@@ -1,17 +1,14 @@
-//! PlumStore is the core data structure for PlumCache, acting as an in-memory key-value store.
+//! `PlumStore`: the public interface to the Plum data structure.
 //!
-//! It is designed to handle two main types of data structures under a unified interface:
-//! - **Atoms**: Simple key-value pairs for individual data entries, managed implicitly as trie leaves.
-//! - **Tries**: Namespace-prefixed keys that are stored in a trie data structure,
-//!   allowing for efficient prefix-based lookups and hierarchical data organization.
+//! ```
+//! PlumStore                  one global instance
+//! └── primary_store: Store
+//!     ├── interner           InternPool of key segments
+//!     └── collection         PlumTrie of PlumAtom nodes
+//! ```
 //!
-//! The store manages a primary storage area where all data is held. It provides `set`, `get`,
-//! and `delete` operations that abstract away the underlying trie implementation for simple
-//! key-value interactions.
-//!
-//! A global singleton pattern is used to provide easy access to the `PlumStore` instance
-//! throughout the application via `GetPlumStore()` and `InitPlumStore()`. This ensures a single
-//! point of truth for the cache data.
+//! Call `InitPlumStore` once at startup, then use `GetPlumStore`. The store has no
+//! locking, so it must not be used from several threads at once.
 
 const std = @import("std");
 const atom = @import("atom.zig");
@@ -19,106 +16,56 @@ const trie = @import("trie.zig");
 const intern = @import("intern.zig");
 const tokenize = @import("../utils/tokenize.zig");
 
-/// A global pointer to the `InternPool` instance. This interner is shared across
-/// `Store` instances (and thus `PlumTrie` and `PlumAtom`) to deduplicate strings
-/// like keys and path segments across the entire cache. It is initialized once
-/// when the primary `Store` is set up.
+/// The pool created by the most recent `Store.init`. Each `Store` also keeps its
+/// own pointer, in `Store.interner`.
 var interner: *intern.InternPool = undefined;
 
-/// `Store` is an internal data structure representing a single storage backend
-/// within PlumCache. Currently, it primarily wraps a `PlumTrie` for all data operations.
-///
-/// It manages an allocator, an interner, and the `PlumTrie` itself.
+/// One storage backend: a `PlumTrie` and the `InternPool` it uses.
 const Store = struct {
-    /// The memory allocator provided to this store, used for all its internal allocations.
-    allocator: std.mem.Allocator,
-    /// A pointer to the shared `InternPool` used for efficient string management.
+    /// Process context used for allocation.
+    __proc: std.process.Init,
+    /// The pool of key segments, owned by this store.
     interner: *intern.InternPool,
-    /// The underlying trie data structure where all key-value pairs are actually stored.
+    /// The trie holding the data.
     collection: trie.PlumTrie,
 
-    /// Initializes a new `Store` instance.
-    ///
-    /// This function sets up a shared `InternPool` and initializes the `PlumTrie`
-    /// which will be used for storing data.
-    ///
-    /// Parameters:
-    ///   - `allocator`: The memory allocator to use for creating the `InternPool`
-    ///                  and initializing the `PlumTrie`.
-    ///
-    /// Returns:
-    ///   - `!Store`: A new `Store` instance on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.OutOfMemory` if memory allocation fails for the `InternPool`
-    ///     or `PlumTrie` initialization.
-    pub fn init(allocator: std.mem.Allocator) !Store {
-        // Allocate and initialize the global interner pool.
-        interner = try allocator.create(intern.InternPool);
-        interner.* = intern.InternPool.init(allocator);
+    /// Creates the intern pool and an empty trie. The store keeps its own copy of
+    /// `delimiter`.
+    pub fn init(proc: std.process.Init, delimiter: []const u8) !Store {
+        if (delimiter.len == 0) return error.EmptyDelimiter;
+        const owned_delimiter = try proc.gpa.dupe(u8, delimiter);
+        errdefer proc.gpa.free(owned_delimiter);
+        // Allocate and initialize the intern pool.
+        interner = try proc.gpa.create(intern.InternPool);
+        interner.* = intern.InternPool.init(proc.gpa);
 
         return Store{
-            .allocator = allocator,
+            .__proc = proc,
             .interner = interner,
-            .collection = try trie.PlumTrie.init(allocator, interner),
+            .collection = try trie.PlumTrie.init(proc, interner, owned_delimiter),
         };
     }
 
-    /// Deinitializes the `Store`, releasing all associated memory.
-    ///
-    /// This function deinitializes the underlying `PlumTrie` and the `InternPool`,
-    /// ensuring all allocated resources are properly freed.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `Store` instance to be deinitialized.
-    ///
-    /// Returns:
-    ///   - `void`
+    /// Frees the trie, then the intern pool.
     pub fn deinit(self: *Store) void {
-        self.interner.deinit();
+        // The trie releases its paths into the interner, so it goes first.
         self.collection.deinit();
+        self.__proc.gpa.free(self.collection.delimiter);
+        self.interner.deinit();
         // Free the memory for the interner struct itself, as it was `create`d.
-        self.allocator.destroy(self.interner);
+        self.__proc.gpa.destroy(self.interner);
     }
 
-    /// Sets or updates the value associated with the given key in this `Store`.
-    ///
-    /// This operation delegates directly to the underlying `PlumTrie`'s `set` method.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `Store` instance.
-    ///   - `key`: A `[]const u8` slice representing the key to set.
-    ///   - `value`: A `[]const u8` slice representing the value to associate with the key.
-    ///
-    /// Returns:
-    ///   - `!void`: An empty result on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.OutOfMemory` if any underlying trie or atom operations
-    ///     fail due to memory exhaustion.
-    ///   - Can propagate other errors from `self.collection.set`.
+    /// Stores a copy of `value` at `key`.
     pub fn set(self: *Store, key: []const u8, value: []const u8) error{OutOfMemory}!void {
         self.collection.set(key, value) catch |err| {
             return err;
         };
     }
 
-    /// Retrieves the value associated with the given key from this `Store`.
-    ///
-    /// This operation delegates directly to the underlying `PlumTrie`'s `get` method.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `Store` instance.
-    ///   - `key`: A `[]const u8` slice representing the key to retrieve.
-    ///
-    /// Returns:
-    ///   - `![]const u8`: The `[]const u8` slice representing the retrieved value on success.
-    ///                   Returns `error.KeyNotFound` if the key does not exist.
-    ///
-    /// Errors:
-    ///   - Can return `error.KeyNotFound` if the key is not present in the trie.
-    ///   - Can propagate other errors from `self.collection.get`.
-    pub fn get(self: *Store, key: []const u8) error{KeyNotFound}!?[]const u8 {
+    /// Returns the value at `key`. Returns `error.KeyNotFound` if the path does not
+    /// exist or its node has no value.
+    pub fn get(self: *Store, key: []const u8) error{KeyNotFound}!?[]u8 {
         if (try self.collection.get(key)) |value| {
             return value;
         } else {
@@ -126,162 +73,76 @@ const Store = struct {
         }
     }
 
-    /// Deletes the entry associated with the given key from this `Store`.
-    ///
-    /// This operation delegates directly to the underlying `PlumTrie`'s `delete` method.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `Store` instance.
-    ///   - `key`: A `[]const u8` slice representing the key to delete.
-    ///
-    /// Returns:
-    ///   - `!void`: An empty result on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.KeyNotFound` if the key is not present in the trie.
-    ///   - Can propagate other errors from `self.collection.delete`.
+    /// Removes `key` and every key under it.
     pub fn delete(self: *Store, key: []const u8) error{KeyNotFound}!void {
-        try self.collection.delete(key) catch |err| {
-            return err;
-        };
+        try self.collection.delete(key);
     }
 };
 
-/// `plum_store` is a global variable that holds the single instance of `PlumStore`.
-/// This makes `PlumStore` a singleton, accessible throughout the application.
-/// It must be initialized once by `InitPlumStore` before use.
+/// The global store. Undefined until `InitPlumStore` succeeds.
 var plum_store: *PlumStore = undefined;
 
-/// Returns the singleton instance of `PlumStore`.
+/// Returns the global store.
 ///
-/// This function should only be called after `InitPlumStore` has been successfully
-/// invoked during application startup. Attempting to call it before initialization
-/// will result in undefined behavior.
-///
-/// Returns:
-///   - `*PlumStore`: A pointer to the global `PlumStore` instance.
+/// Calling this before `InitPlumStore` has succeeded is undefined behavior.
 pub fn GetPlumStore() *PlumStore {
     return plum_store;
 }
 
-/// Initializes the global singleton `PlumStore` instance.
+/// Creates the global store. Call once, before `GetPlumStore`.
 ///
-/// This function allocates memory for `PlumStore`, initializes it using the provided
-/// allocator, and assigns it to the global `plum_store` variable.
-/// It should be called exactly once at the application's startup.
-///
-/// Parameters:
-///   - `allocator`: The memory allocator to use for creating the `PlumStore` instance
-///                  and its internal components.
-///
-/// Returns:
-///   - `!void`: An empty result on success.
-///
-/// Errors:
-///   - Can return `error.PlumStoreInitError` if initial allocation for `PlumStore` fails.
-///   - Can propagate errors from `PlumStore.init` (e.g., `error.OutOfMemory` from internal `Store.init`).
-pub fn InitPlumStore(allocator: std.mem.Allocator) !void {
+/// Returns `error.PlumStoreInitError` if the store cannot be allocated, or the
+/// error from `PlumStore.init`.
+pub fn InitPlumStore(proc: std.process.Init, delimiter: []const u8) !void {
     // Allocate memory for the global PlumStore instance.
-    plum_store = allocator.create(PlumStore) catch return error.PlumStoreInitError;
+    plum_store = proc.gpa.create(PlumStore) catch return error.PlumStoreInitError;
     // Initialize the PlumStore instance. If initialization fails, destroy the
     // allocated memory and return the error.
-    plum_store.* = PlumStore.init(allocator) catch |err| {
-        allocator.destroy(plum_store);
+    plum_store.* = PlumStore.init(proc, delimiter) catch |err| {
+        proc.gpa.destroy(plum_store);
         return err;
     };
 }
 
-/// `PlumStore` is the top-level public data structure that serves as PlumCache's
-/// primary interface for client operations (SET, GET, DELETE).
+/// The key-value store used by the command handlers.
 ///
-/// It encapsulates one or more `Store` instances (currently just `primary_store`),
-/// providing a unified API to interact with the underlying data storage mechanisms.
+/// Keys are paths split on the store's delimiter. See `PlumTrie` for how they are interpreted.
 pub const PlumStore = struct {
-    /// The memory allocator used by this `PlumStore` instance for its internal components.
-    allocator: std.mem.Allocator,
-    /// The primary storage backend, which uses a `PlumTrie` to store all data.
+    /// Process context used for allocation.
+    __proc: std.process.Init,
+    /// The backend holding all data.
     primary_store: Store,
 
-    /// Initializes a new `PlumStore` instance.
-    ///
-    /// This function initializes the `primary_store` component, which in turn sets up
-    /// the `PlumTrie` and `InternPool`.
-    ///
-    /// Parameters:
-    ///   - `allocator`: The memory allocator to use for initializing internal stores.
-    ///
-    /// Returns:
-    ///   - `!PlumStore`: A new `PlumStore` instance on success.
-    ///
-    /// Errors:
-    ///   - Can propagate errors from `Store.init` (e.g., `error.OutOfMemory`).
-    pub fn init(allocator: std.mem.Allocator) !PlumStore {
+    /// Creates an empty store that splits keys on `delimiter`. Returns
+    /// `error.EmptyDelimiter` if it is empty.
+    pub fn init(proc: std.process.Init, delimiter: []const u8) !PlumStore {
         return PlumStore{
-            .allocator = allocator,
-            .primary_store = try Store.init(allocator),
+            .__proc = proc,
+            .primary_store = try Store.init(proc, delimiter),
         };
     }
 
-    /// Deinitializes the `PlumStore`, releasing all resources.
+    /// Frees all stored data.
     ///
-    /// This function deinitializes all internal `Store` instances, ensuring that
-    /// their associated memory (including tries and intern pools) is freed.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `PlumStore` instance to be deinitialized.
-    ///
-    /// Returns:
-    ///   - `void`
+    /// For the global store, the caller must also destroy the `PlumStore` itself.
     pub fn deinit(self: *PlumStore) void {
         self.primary_store.deinit();
     }
 
-    /// Inserts or updates a key-value pair in the `PlumStore`.
-    ///
-    /// This function acts as the public interface for setting data. It delegates
-    /// the actual storage operation to the `primary_store`'s `set` method, which
-    /// handles the underlying trie logic.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `PlumStore` instance.
-    ///   - `key`: The `[]const u8` key for the data. This can be a simple key or
-    ///            a trie path (e.g., "namespace:path:to:value").
-    ///   - `value`: The `[]const u8` value to associate with the key.
-    ///
-    /// Returns:
-    ///   - `!void`: An empty result on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.OutOfMemory` if any underlying storage operation
-    ///     fails due to insufficient memory.
-    ///   - Can propagate other errors from `self.primary_store.set`.
+    /// Stores a copy of `value` at `key`, replacing any existing value.
     pub fn set(self: *PlumStore, key: []const u8, value: []const u8) error{OutOfMemory}!void {
         self.primary_store.set(key, value) catch |err| {
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return err, // Re-throw other errors
             }
         };
     }
 
-    /// Retrieves the value associated with the given key from the `PlumStore`.
+    /// Returns the value at `key`, or `error.KeyNotFound` if there is none.
     ///
-    /// This function acts as the public interface for getting data. It delegates
-    /// the actual retrieval operation to the `primary_store`'s `get` method.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `PlumStore` instance.
-    ///   - `key`: The `[]const u8` key for the data to retrieve. This can be a
-    ///            simple key or a trie path.
-    ///
-    /// Returns:
-    ///   - `![]const u8`: The `[]const u8` slice representing the retrieved value
-    ///                   on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.KeyNotFound` if the key does not exist in the store.
-    ///   - Can propagate other errors from `self.primary_store.get`.
-    pub fn get(self: *PlumStore, key: []const u8) ![]const u8 {
+    /// The slice belongs to the store and is invalidated when the key is overwritten
+    /// or deleted.
+    pub fn get(self: *PlumStore, key: []const u8) ![]u8 {
         if (try self.primary_store.get(key)) |value| {
             return value;
         } else {
@@ -289,24 +150,87 @@ pub const PlumStore = struct {
         }
     }
 
-    /// Deletes the entry associated with the given key from the `PlumStore`.
+    /// Removes `key` and every key under it.
     ///
-    /// This function acts as the public interface for deleting data. It delegates
-    /// the actual deletion operation to the `primary_store`'s `delete` method.
-    ///
-    /// Parameters:
-    ///   - `self`: A pointer to the `PlumStore` instance.
-    ///   - `key`: The `[]const u8` key of the entry to delete.
-    ///
-    /// Returns:
-    ///   - `!void`: An empty result on success.
-    ///
-    /// Errors:
-    ///   - Can return `error.KeyNotFound` if the key does not exist in the store.
-    ///   - Can propagate other errors from `self.primary_store.delete`.
-    pub fn delete(self: *PlumStore, key: []const u8) !void {
-        try self.primary_store.delete(key) catch |err| {
-            return err;
-        };
+    /// Returns `error.KeyNotFound` if the path does not exist.
+    pub fn delete(self: *PlumStore, key: []const u8) error{KeyNotFound}!void {
+        try self.primary_store.delete(key);
     }
 };
+
+fn testProc() std.process.Init {
+    return .{
+        .minimal = undefined,
+        .arena = undefined,
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .environ_map = undefined,
+        .preopens = undefined,
+    };
+}
+
+test "deinit frees nested, shared and overwritten entries" {
+    var s = try PlumStore.init(testProc(), ":");
+    defer s.deinit();
+
+    try s.set("a:b", "one");
+    try s.set("a:b", "two");
+    try s.set("c:b", "three");
+    try std.testing.expectEqualStrings("two", try s.get("a:b"));
+    try std.testing.expectEqualStrings("three", try s.get("c:b"));
+}
+
+test "deinit works after the intern pool has grown" {
+    var s = try PlumStore.init(testProc(), ":");
+    defer s.deinit();
+
+    var buf: [16]u8 = undefined;
+    for (0..200) |i| {
+        try s.set(try std.fmt.bufPrint(&buf, "key{d}", .{i}), "v");
+    }
+}
+
+test "delete removes a key and its children only" {
+    var s = try PlumStore.init(testProc(), ":");
+    defer s.deinit();
+
+    try s.set("a:b:c", "child");
+    try s.set("a:d", "sibling");
+    try s.delete("a:b");
+
+    try std.testing.expectError(error.KeyNotFound, s.get("a:b"));
+    try std.testing.expectError(error.KeyNotFound, s.get("a:b:c"));
+    try std.testing.expectEqualStrings("sibling", try s.get("a:d"));
+    try std.testing.expectError(error.KeyNotFound, s.delete("missing"));
+
+    try s.set("a:b", "again");
+    try std.testing.expectEqualStrings("again", try s.get("a:b"));
+}
+
+test "keys are split on ':' into separate levels" {
+    var s = try PlumStore.init(testProc(), ":");
+    defer s.deinit();
+
+    try s.set("user:name", "Alice");
+    try s.delete("user");
+    try std.testing.expectError(error.KeyNotFound, s.get("user:name"));
+}
+
+test "keys are split on the given delimiter only" {
+    var config_value = [_]u8{ '-', '>' };
+    var s = try PlumStore.init(testProc(), &config_value);
+    defer s.deinit();
+    // The store must keep its own copy: the config is freed after startup.
+    @memset(&config_value, 'x');
+
+    try s.set("a->b", "nested");
+    try s.set("c:d", "flat");
+    try s.delete("a");
+    try std.testing.expectError(error.KeyNotFound, s.get("a->b"));
+    try std.testing.expectError(error.KeyNotFound, s.delete("c"));
+    try std.testing.expectEqualStrings("flat", try s.get("c:d"));
+}
+
+test "an empty delimiter is rejected" {
+    try std.testing.expectError(error.EmptyDelimiter, PlumStore.init(testProc(), ""));
+}
