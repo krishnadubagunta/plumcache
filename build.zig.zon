@@ -42,7 +42,7 @@
         },
         .plumplugin = .{
             // Local checkout while the plugin interface is unpublished.
-            .path = "../plumplugin",
+            .path = "git+https://github.com/krishnadubagunta/plumplugin#080d6352090fc625186adbe8a18e1da7c8cbe242",
         },
     },
     .paths = .{
